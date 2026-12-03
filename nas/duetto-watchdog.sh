@@ -9,6 +9,9 @@
 # It also catches "silent" stalls, where the radio still says it's playing:
 # while audio flows, the play position counts up; when the stream stalls it
 # stops moving. Two identical readings 15 s to 2 min apart count as a stall.
+# After each restart it expects the radio to be playing again: if it gives up on
+# the station and sits idle (e.g. in a menu) for 90 s, that counts as a failure
+# of that station too, so the per-station limit still leads to the fallback.
 # Some streams (e.g. WCRB, WBUR) always report position 0 while playing fine, so
 # this check only applies to stations the script has seen counting up; it keeps
 # that list in duetto-watchdog.counting.
@@ -70,6 +73,7 @@ RESTARTS="$DIR/duetto-watchdog.restarts"     # "time<TAB>station" for each recov
 PAUSED="$DIR/duetto-watchdog.paused"         # time until which automatic recoveries are paused
 OUTAGE="$DIR/duetto-watchdog.outage"         # exists during outage mode; holds the time it started
 COUNTING="$DIR/duetto-watchdog.counting"     # stations seen with a moving play position (only these get the silent check)
+EXPECT="$DIR/duetto-watchdog.expect"         # after a restart: when, and which station should be playing again
 T=$(printf '\t')
 
 # Only one run at a time: restoring presets can take a minute or two, longer
@@ -243,6 +247,10 @@ no_silent_check() {
 }
 
 # Power off/on, then make sure the radio really came back on (a lost "on" would leave it off).
+# After a restart (or switch) by this script, the radio should be playing again
+# within a few minutes; remember what we expect to hear.
+expect_play() { printf '%s\t%s\n' "$now" "$1" > "$EXPECT"; }
+
 power_cycle() {
   local i
   put netRemote.sys.power 0; sleep 2; put netRemote.sys.power 1
@@ -286,6 +294,8 @@ recover() {
   [ -f "$PAUSED" ] && [ "$now" -lt "$(cat "$PAUSED")" ] && return 1
   rm -f "$PAUSED"
   station=$(get_text netRemote.play.info.name)
+  # Right after one of our restarts the radio may show no station name; it's still the one we restarted.
+  [ -z "$station" ] && [ -n "$expect_station" ] && station=$expect_station
   # Keep only the last hour of recoveries.
   if [ -f "$RESTARTS" ]; then
     awk -F"$T" -v t=$((now - 3600)) '$1 > t' "$RESTARTS" > "$RESTARTS.tmp" && mv "$RESTARTS.tmp" "$RESTARTS"
@@ -310,14 +320,14 @@ recover() {
   if [ -f "$OUTAGE" ]; then
     since=$(date -d "@$(cat "$OUTAGE")" '+%H:%M' 2>/dev/null)
     log "Stream $1 on \"$station\" ($2), still down (outage since ${since:-earlier}): restarting (power off/on), next try in $((OUTAGE_GAP / 60)) min at the earliest"
-    power_cycle
+    power_cycle; expect_play "$station"
     return 0
   fi
   if [ "$n_other" -ge 1 ]; then
     other=$(awk -F"$T" -v s="$station" '$2 != s && $2 != "" {o = $2} END {print o}' "$RESTARTS")
     rm -f "$OUTAGE.ok"; echo "$now" > "$OUTAGE"
     log "Stream $1 on \"$station\" ($2), and \"$other\" also failed this hour: looks like an internet or radio problem, not the station. Restarting (power off/on) at most every $((OUTAGE_GAP / 60)) min until a stream plays"
-    power_cycle
+    power_cycle; expect_play "$station"
     return 0
   fi
   # The fallback preset, from the backup of the presets.
@@ -330,13 +340,14 @@ recover() {
     log "Stream $1 on \"$station\" ($2), ${nth} times this hour: switching to \"$fb_name\" (preset $((fb_slot + 1)))"
     put netRemote.nav.state 1
     put netRemote.nav.action.selectPreset "$fb_slot"
+    expect_play "$fb_name"
   elif [ "$nth" -ge "$STATION_LIMIT" ]; then   # no other station to switch to: back off as in an outage
     rm -f "$OUTAGE.ok"; echo "$now" > "$OUTAGE"
     log "Stream $1 on \"$station\" ($2), ${nth} times this hour and no other station to switch to: restarting (power off/on) at most every $((OUTAGE_GAP / 60)) min until it plays"
-    power_cycle
+    power_cycle; expect_play "$station"
   else
     log "Stream $1 on \"$station\" ($2): restarting (power off/on)"
-    power_cycle
+    power_cycle; expect_play "$station"
   fi
   return 0
 }
@@ -386,6 +397,19 @@ check() {
     1|4) kind=buffering; limit=$BUFFERING_AFTER ;;
     *)   kind=ok ;;
   esac
+
+  # After one of our restarts the radio must actually play again. If it gives up
+  # on the station and sits idle (e.g. in a menu), that counts as a failure too.
+  expect_at=0; expect_station=""
+  if [ -f "$EXPECT" ]; then
+    IFS="$T" read -r expect_at expect_station < "$EXPECT"
+    : "${expect_at:=0}"
+    if [ "$power" != 1 ] || [ "$mode" != 0 ] || [ "$status" = 2 ] || [ $((now - expect_at)) -gt 900 ]; then
+      rm -f "$EXPECT"; expect_station=""     # playing again, or someone switched it off or over
+    elif [ "$kind" = ok ]; then
+      kind=idle; limit=$BUFFERING_AFTER
+    fi
+  fi
 
   # Silent stall: "playing", but the position hasn't moved since the last check.
   # Only for stations already seen with a moving position (see counts()).
@@ -440,13 +464,18 @@ check() {
   fi
 
   if [ "$bad_since" = 0 ]; then
-    log "Stream $kind on \"$(get_text netRemote.play.info.name)\" (status $status), watching"
+    shown=$(get_text netRemote.play.info.name); [ -z "$shown" ] && shown=$expect_station
+    if [ "$kind" = idle ]; then
+      log "Radio idle on \"$shown\" after the restart (status ${status:-?}), watching"
+    else
+      log "Stream $kind on \"$shown\" (status $status), watching"
+    fi
     echo "$now $last_restart" > "$STATE"
     return
   fi
 
   if [ $((now - bad_since)) -ge "$limit" ] && [ $((now - last_restart)) -ge "$COOLDOWN" ] &&
-     recover "$kind" "for $((now - bad_since)) s"; then
+     recover "$kind" "for $((now - bad_since)) s$([ "$kind" = idle ] && echo ', not playing after the restart')"; then
     echo "0 $now" > "$STATE"
   else
     echo "$bad_since $last_restart" > "$STATE"
