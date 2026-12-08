@@ -247,6 +247,13 @@ no_silent_check() {
 }
 
 # Power off/on, then make sure the radio really came back on (a lost "on" would leave it off).
+# The radio's Wi-Fi signal (netRemote.sys.net.wlan.rssi), for log lines: ", Wi-Fi 49".
+wifi_note() {
+  local w
+  w=$(get netRemote.sys.net.wlan.rssi)
+  [ -n "$w" ] && printf ', Wi-Fi %s' "$w"
+}
+
 # After a restart (or switch) by this script, the radio should be playing again
 # within a few minutes; remember what we expect to hear.
 expect_play() { printf '%s\t%s\n' "$now" "$1" > "$EXPECT"; }
@@ -372,6 +379,10 @@ check() {
   status=$(get netRemote.play.status)
   pos=$(get netRemote.play.position)       # milliseconds since the stream started
 
+  # The radio answered "on" but not one of the other questions (a dropped reply):
+  # skip this check rather than mistake it for a change of source.
+  if [ "$power" = 1 ] && { [ -z "$mode" ] || [ -z "$status" ]; }; then return; fi
+
   # --- Presets: check when the radio has just come on, and hourly to keep the backup current ---
   prev_power=""; prev_seen=0; pending=0; last_read=0; last_count=""
   [ -f "$PSTATE" ] && read -r prev_power prev_seen pending last_read last_count < "$PSTATE"
@@ -432,7 +443,7 @@ check() {
     if [ "$pos" = "$last_pos" ] && [ "$last_pos_at" != 0 ] && [ "$age" -ge 15 ] && [ "$age" -le 120 ] &&
        counts "$name" && ! no_silent_check "$name"; then
       if [ $((now - last_restart)) -ge "$COOLDOWN" ] &&
-         recover silent "says playing, but position stuck at $pos for $age s"; then
+         recover silent "says playing, but position stuck at $pos for $age s$(wifi_note)"; then
         echo "0 $now" > "$STATE"
         echo "-1 0" > "$STATE.pos"
         return
@@ -466,16 +477,16 @@ check() {
   if [ "$bad_since" = 0 ]; then
     shown=$(get_text netRemote.play.info.name); [ -z "$shown" ] && shown=$expect_station
     if [ "$kind" = idle ]; then
-      log "Radio idle on \"$shown\" after the restart (status ${status:-?}), watching"
+      log "Radio idle on \"$shown\" after the restart (status ${status:-?}$(wifi_note)), watching"
     else
-      log "Stream $kind on \"$shown\" (status $status), watching"
+      log "Stream $kind on \"$shown\" (status $status$(wifi_note)), watching"
     fi
     echo "$now $last_restart" > "$STATE"
     return
   fi
 
   if [ $((now - bad_since)) -ge "$limit" ] && [ $((now - last_restart)) -ge "$COOLDOWN" ] &&
-     recover "$kind" "for $((now - bad_since)) s$([ "$kind" = idle ] && echo ', not playing after the restart')"; then
+     recover "$kind" "for $((now - bad_since)) s$([ "$kind" = idle ] && echo ', not playing after the restart')$(wifi_note)"; then
     echo "0 $now" > "$STATE"
   else
     echo "$bad_since $last_restart" > "$STATE"
